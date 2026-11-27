@@ -3247,18 +3247,8 @@ class SteamFriendMonitor(Star):
             image_path = await self._render_status_image(
                 ordered_players, event.unified_msg_origin
             )
-            try:
-                await self._push_image(event.unified_msg_origin, "", image_path)
-            except Exception as e:
-                # 发送阶段失败（如 NapCat 发送超时）不代表状态获取失败，避免把原始异常发到群里
-                logger.warning(
-                    f"[steam-monitor] status image push failed target={group_id}: "
-                    f"{type(e).__name__}: {e}"
-                )
-                event.stop_event()
-                yield event.plain_result("状态图发送超时，若未收到图片请稍后重试")
-                return
             event.stop_event()
+            yield event.image_result(image_path)
         except RuntimeError as e:
             logger.error(f"[steam-monitor] status failed: {e}")
             event.stop_event()
@@ -3325,17 +3315,8 @@ class SteamFriendMonitor(Star):
                     ordered_players, group_id
                 )
                 image_path = await self._render_status_image(ordered_players, group_id)
-                try:
-                    await self._push_image(group_id, "", image_path)
-                except Exception as e:
-                    logger.warning(
-                        f"[steam-monitor] sfm_test image push failed target={group_id}: "
-                        f"{type(e).__name__}: {e}"
-                    )
-                    event.stop_event()
-                    yield event.plain_result("状态图发送超时，若未收到图片请稍后重试")
-                    return
                 event.stop_event()
+                yield event.image_result(image_path)
             except RuntimeError as e:
                 logger.error(f"[steam-monitor] sfm_test force refresh failed: {e}")
                 event.stop_event()
