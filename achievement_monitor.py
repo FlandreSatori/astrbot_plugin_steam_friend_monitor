@@ -1,18 +1,19 @@
-import json
-import io
 import hashlib
+import io
+import json
 import time
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
-import aiohttp
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 from astrbot.api import logger
-from .emoji_text import draw_text_with_emoji, measure_text_with_emoji
+
+from .emoji_text import draw_text_with_emoji
+from .network import download_image
 
 
 class AchievementMonitor:
@@ -21,6 +22,7 @@ class AchievementMonitor:
     def __init__(
         self,
         data_dir: Path,
+        client: httpx.AsyncClient,
         steam_api_base: str = "https://api.steampowered.com",
     ):
         self.data_dir = Path(data_dir)
@@ -36,17 +38,16 @@ class AchievementMonitor:
         self.achievement_blacklist: set[str] = set()
         self.achievement_blacklist_until: Dict[str, float] = {}
         self.blacklist_cooldown_sec = 6 * 3600
-        self.details_cache: OrderedDict[tuple[str, str], tuple[float, Dict[str, Any]]] = OrderedDict()
+        self.details_cache: OrderedDict[
+            tuple[str, str, str], tuple[float, dict[str, Any]]
+        ] = OrderedDict()
         self.details_cache_ttl_sec = 3600
         self.details_cache_max_items = 256
         self.icon_max_bytes = 2 * 1024 * 1024
-        self.http = httpx.AsyncClient(timeout=15, follow_redirects=True)
+        self.http = client
 
         self._load_achievements_cache()
         self._load_blacklist()
-
-    async def aclose(self):
-        await self.http.aclose()
 
     def _make_key(self, target: str, steamid: str, appid: str) -> str:
         return json.dumps([str(target), str(steamid), str(appid)], ensure_ascii=False)
@@ -176,56 +177,37 @@ class AchievementMonitor:
             return None
 
         url = f"{self.steam_api_base}/ISteamUserStats/GetPlayerAchievements/v1/"
-        lang_list = ["schinese", "english", "en"]
+        # Achievement IDs are language independent. Retry on the next poll, not
+        # nine times in a row for a private profile, a proxy outage or a 429.
+        try:
+            resp = await self.http.get(
+                url, params={"key": api_key, "steamid": steamid, "appid": appid}
+            )
+            if resp.status_code != 200:
+                logger.debug(
+                    f"[steam-monitor] achievements appid={appid} status={resp.status_code}"
+                )
+                return None
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug(
+                f"[steam-monitor] achievements appid={appid}: {type(exc).__name__}"
+            )
+            return None
 
-        all_failed = True
-        for lang in lang_list:
-            params = {
-                "key": api_key,
-                "steamid": steamid,
-                "appid": appid,
-                "l": lang,
-            }
-            for attempt in range(3):
-                try:
-                    resp = await self.http.get(url, params=params)
-                    if resp.status_code == 401:
-                        logger.info(
-                            f"[steam-monitor] no permission to read achievements steamid={steamid} appid={appid}"
-                        )
-                        return None
-                    if resp.status_code != 200:
-                        continue
-
-                    data = resp.json()
-                    achievements = (
-                        data.get("playerstats", {}).get("achievements", [])
-                        if isinstance(data, dict)
-                        else []
-                    )
-                    if not isinstance(achievements, list):
-                        continue
-
-                    # 只要成功拿到 achievements 列表，就视为请求成功。
-                    all_failed = False
-
-                    unlocked = {
-                        str(ach.get("apiname", "")).strip()
-                        for ach in achievements
-                        if isinstance(ach, dict)
-                        and ach.get("achieved", 0) == 1
-                        and str(ach.get("apiname", "")).strip()
-                    }
-
-                    return unlocked
-                except Exception as e:
-                    logger.debug(
-                        f"[steam-monitor] get player achievements failed attempt={attempt + 1} appid={appid} lang={lang}: {e}"
-                    )
-
-        if all_failed:
-            self.mark_blacklisted(appid, reason="get_player_achievements_all_failed")
-        return None
+        stats = data.get("playerstats") if isinstance(data, dict) else None
+        if not isinstance(stats, dict) or stats.get("success") is False:
+            return None
+        achievements = stats.get("achievements")
+        if not isinstance(achievements, list):
+            return None
+        return {
+            str(ach["apiname"]).strip()
+            for ach in achievements
+            if isinstance(ach, dict)
+            and ach.get("achieved") == 1
+            and str(ach.get("apiname") or "").strip()
+        }
 
     async def get_achievement_details(
         self,
@@ -240,13 +222,13 @@ class AchievementMonitor:
         if not appid or self.is_blacklisted(appid):
             return {}
 
-        cache_key = (str(target), appid)
+        cache_key = (str(target), appid, lang)
         cached = self.details_cache.get(cache_key)
         if cached:
             ts, payload = cached
             if (time.time() - ts) <= self.details_cache_ttl_sec:
                 self.details_cache.move_to_end(cache_key)
-                return payload
+                return {name: detail.copy() for name, detail in payload.items()}
             self.details_cache.pop(cache_key, None)
 
         details: Dict[str, Any] = {}
@@ -254,13 +236,15 @@ class AchievementMonitor:
             f"{self.steam_api_base}/ISteamUserStats/"
             f"GetGlobalAchievementPercentagesForApp/v2/?gameid={appid}"
         )
-        lang_list = [lang, "schinese", "english", "en"]
+        lang_list = dict.fromkeys([lang, "schinese", "english", "en"])
 
         try:
             # 先取解锁率
             percents: Dict[str, Any] = {}
             try:
                 stats_resp = await self.http.get(url_stats)
+                if stats_resp.status_code == 429:
+                    return {}
                 if stats_resp.status_code == 200:
                     stats_data = stats_resp.json()
                     arr = (
@@ -278,11 +262,12 @@ class AchievementMonitor:
                 logger.debug(f"[steam-monitor] get achievement percents failed appid={appid}: {e}")
 
             for try_lang in lang_list:
-                schema_url = (
-                    f"{self.steam_api_base}/ISteamUserStats/GetSchemaForGame/v2/"
-                    f"?appid={appid}&key={api_key}&l={try_lang}"
+                resp = await self.http.get(
+                    f"{self.steam_api_base}/ISteamUserStats/GetSchemaForGame/v2/",
+                    params={"appid": appid, "key": api_key, "l": try_lang},
                 )
-                resp = await self.http.get(schema_url)
+                if resp.status_code in (401, 403, 429) or resp.status_code >= 500:
+                    break
                 if resp.status_code == 400 and api_key and steamid:
                     # 降级为玩家成就接口，至少拿到名称
                     p_resp = await self.http.get(
@@ -294,6 +279,11 @@ class AchievementMonitor:
                             "l": try_lang,
                         },
                     )
+                    if (
+                        p_resp.status_code in (401, 403, 429)
+                        or p_resp.status_code >= 500
+                    ):
+                        break
                     if p_resp.status_code == 200:
                         p_data = p_resp.json()
                         arr = (
@@ -363,10 +353,16 @@ class AchievementMonitor:
                 if any(str(v.get("description", "")).strip() for v in details.values()):
                     break
         except Exception as e:
-            logger.warning(f"[steam-monitor] get achievement details failed appid={appid}: {e}")
+            logger.warning(
+                f"[steam-monitor] get achievement details failed appid={appid}: {type(e).__name__}"
+            )
 
         if details:
-            self.details_cache[cache_key] = (time.time(), details)
+            # Card rendering adds a display name; keep it out of the cached schema.
+            self.details_cache[cache_key] = (
+                time.time(),
+                {name: detail.copy() for name, detail in details.items()},
+            )
             self.details_cache.move_to_end(cache_key)
             while len(self.details_cache) > self.details_cache_max_items:
                 self.details_cache.popitem(last=False)
@@ -405,7 +401,6 @@ class AchievementMonitor:
 
     async def _load_achievement_icon(
         self,
-        session: aiohttp.ClientSession,
         icon_url: str,
         icon_size: int,
     ) -> Image.Image | None:
@@ -417,46 +412,13 @@ class AchievementMonitor:
 
         if cache_path.exists():
             try:
-                raw = cache_path.read_bytes()
+                raw = cache_path.read_bytes() or None
             except Exception as e:
                 logger.debug(f"[steam-monitor] read icon cache failed: {e}")
 
-        if raw is None:
-            try:
-                async with session.get(icon_url) as response:
-                    if response.status == 200:
-                        content_type = str(response.headers.get("Content-Type", "")).lower()
-                        if content_type and not content_type.startswith("image/"):
-                            logger.warning(
-                                f"[steam-monitor] skip non-image icon content-type={content_type} url={icon_url}"
-                            )
-                            return None
-
-                        content_length = int(response.headers.get("Content-Length", "0") or 0)
-                        if content_length > self.icon_max_bytes:
-                            logger.warning(
-                                f"[steam-monitor] icon too large by header size={content_length} url={icon_url}"
-                            )
-                            return None
-
-                        buf = bytearray()
-                        async for chunk in response.content.iter_chunked(65536):
-                            if not chunk:
-                                continue
-                            buf.extend(chunk)
-                            if len(buf) > self.icon_max_bytes:
-                                logger.warning(
-                                    f"[steam-monitor] icon too large while reading url={icon_url}"
-                                )
-                                return None
-                        raw = bytes(buf)
-                        if raw:
-                            try:
-                                cache_path.write_bytes(raw)
-                            except Exception as e:
-                                logger.debug(f"[steam-monitor] write icon cache failed: {e}")
-            except Exception as e:
-                logger.debug(f"[steam-monitor] download icon failed: {e}")
+        from_cache = raw is not None
+        if not from_cache:
+            raw = await download_image(self.http, icon_url, self.icon_max_bytes)
 
         if not raw:
             return None
@@ -467,8 +429,20 @@ class AchievementMonitor:
             mask_icon = Image.new("L", (icon_size, icon_size), 0)
             ImageDraw.Draw(mask_icon).rounded_rectangle((0, 0, icon_size, icon_size), 12, fill=255)
             icon_img.putalpha(mask_icon)
+            if not from_cache:
+                try:
+                    cache_path.write_bytes(raw)
+                except OSError as exc:
+                    logger.debug(
+                        f"[steam-monitor] icon cache write failed: {type(exc).__name__}"
+                    )
             return icon_img
         except Exception as e:
+            if from_cache:
+                try:
+                    cache_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             logger.debug(f"[steam-monitor] decode icon failed: {e}")
             return None
 
@@ -653,161 +627,160 @@ class AchievementMonitor:
         draw.text((bar_x + bar_w - progress_text_w - 6, bar_y - 2), progress_text, fill=(142, 207, 255), font=font_percent)
 
         y = padding_v + header_h + padding_v
-        async with aiohttp.ClientSession() as session:
-            idx = 0
-            for apiname in new_achievements:
-                detail = achievement_details.get(apiname)
-                if not detail:
-                    y += card_heights[idx] + card_gap
-                    idx += 1
-                    continue
-
-                name_lines, desc_lines, percent_str = card_texts[idx]
-                percent_num = percents[idx]
-                card_h = card_heights[idx]
-                card_x0 = padding_h
-                card_x1 = width - padding_h
-                card_y0 = int(y)
-                card_y1 = int(y + card_h)
-                card_w = card_x1 - card_x0
-                card_hh = card_y1 - card_y0
-
-                card_bg = Image.new("RGBA", (card_w, card_hh), card_base_bg)
-                card = Image.new("RGBA", (card_w, card_hh), (0, 0, 0, 0))
-                mask = Image.new("L", (card_w, card_hh), 0)
-                mask_draw = ImageDraw.Draw(mask)
-                mask_draw.rounded_rectangle((0, 0, card_w, card_hh), radius=card_radius, fill=255)
-                card.paste(card_bg, (0, 0), mask)
-
-                if percent_num < 10:
-                    border_draw = ImageDraw.Draw(card)
-                    gold_color = (255, 215, 128, 255)
-                    border_width = 3
-                    border_rect = (
-                        border_width // 2,
-                        border_width // 2,
-                        card_w - border_width // 2 - 1,
-                        card_hh - border_width // 2 - 1,
-                    )
-                    border_draw.rounded_rectangle(border_rect, radius=card_radius, outline=gold_color, width=border_width)
-
-                bar_margin_x = 18
-                bar_margin_y = 12
-                card_bar_height = 8
-                bar_radius2 = card_bar_height // 2
-                bar_x0 = bar_margin_x
-                bar_x1 = card_w - bar_margin_x
-                bar_y1 = card_hh - bar_margin_y
-                bar_y0 = bar_y1 - card_bar_height
-                card_draw = ImageDraw.Draw(card)
-                card_draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=bar_radius2, fill=(60, 62, 70, 180))
-                if percent_num > 0:
-                    card_fill_w = int((bar_x1 - bar_x0) * percent_num / 100)
-                    if card_fill_w > 0:
-                        card_draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + card_fill_w, bar_y1), radius=bar_radius2, fill=(26, 159, 255, 255))
-
-                card_fg = Image.new("RGBA", (card_w, card_hh), card_inner_bg)
-                card.paste(card_fg, (0, 0), mask)
-                img.alpha_composite(card, (card_x0, card_y0))
-
-                icon_url = detail.get("icon")
-                icon_img = None
-                if icon_url:
-                    icon_img = await self._load_achievement_icon(session, str(icon_url), icon_size)
-
-                icon_x = card_x0 + 12
-                icon_y = card_y0 + (card_h - icon_size) // 2
-                if icon_img:
-                    if percent_num < 10:
-                        glow_size = 10
-                        canvas_size = icon_size + 2 * glow_size
-                        icon_canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-                        glow = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-                        glow_draw = ImageDraw.Draw(glow)
-                        for r in range(canvas_size // 2, icon_size // 2, -1):
-                            alpha = int(120 * (canvas_size // 2 - r) / glow_size)
-                            color = (255, 220, 60, max(0, alpha))
-                            glow_draw.ellipse(
-                                [
-                                    canvas_size // 2 - r,
-                                    canvas_size // 2 - r,
-                                    canvas_size // 2 + r,
-                                    canvas_size // 2 + r,
-                                ],
-                                outline=None,
-                                fill=color,
-                            )
-                        icon_canvas = Image.alpha_composite(icon_canvas, glow)
-                        icon_canvas.paste(icon_img, (glow_size, glow_size), icon_img)
-                        img.alpha_composite(icon_canvas, (icon_x - glow_size, icon_y - glow_size))
-                    else:
-                        img.alpha_composite(icon_img, (icon_x, icon_y))
-
-                text_x = icon_x + icon_size + icon_margin_right
-                text_y = card_y0 + text_margin_top
-                for i, line in enumerate(name_lines):
-                    draw.text((text_x, text_y + i * 22), line, fill=(255, 255, 255), font=font_name)
-                desc_y = text_y + len(name_lines) * 22 + 2
-                for i, line in enumerate(desc_lines):
-                    draw.text((text_x, desc_y + i * 18), line, fill=(187, 187, 187), font=font_desc)
-                percent_y = desc_y + len(desc_lines) * 18 + 6
-
-                percent_label = "全球解锁率："
-                percent_label_bbox = draw.textbbox((0, 0), percent_label, font=font_percent)
-                label_w = percent_label_bbox[2] - percent_label_bbox[0]
-                bar_x_text = text_x + label_w + 4
-                bar_y_text = percent_y + 4
-                bar_height_text = 10
-                bar_length = card_x1 - bar_x_text - 48
-                bar_radius3 = bar_height_text // 2
-
-                if percent_num < 10:
-                    glow_radius = 16
-                    for r in range(glow_radius, 0, -4):
-                        draw.text(
-                            (text_x, percent_y),
-                            percent_label,
-                            fill=(255, 220, 60, int(60 * r / glow_radius)),
-                            font=font_percent,
-                        )
-                    value_x = bar_x_text + bar_length + 8
-                    for r in range(glow_radius, 0, -4):
-                        draw.text(
-                            (value_x, percent_y),
-                            percent_str,
-                            fill=(255, 220, 60, int(60 * r / glow_radius)),
-                            font=font_percent,
-                        )
-
-                draw.text(
-                    (text_x, percent_y),
-                    percent_label,
-                    fill=(142, 207, 255) if percent_num >= 10 else (255, 220, 60),
-                    font=font_percent,
-                )
-                draw.rounded_rectangle(
-                    (bar_x_text, bar_y_text, bar_x_text + bar_length, bar_y_text + bar_height_text),
-                    radius=bar_radius3,
-                    fill=(60, 62, 70, 180),
-                )
-                if percent_num > 0:
-                    fill_w_text = int(bar_length * percent_num / 100)
-                    if fill_w_text > 0:
-                        draw.rounded_rectangle(
-                            (bar_x_text, bar_y_text, bar_x_text + fill_w_text, bar_y_text + bar_height_text),
-                            radius=bar_radius3,
-                            fill=(26, 159, 255, 255),
-                        )
-                value_x = bar_x_text + bar_length + 8
-                draw.text(
-                    (value_x, percent_y),
-                    percent_str,
-                    fill=(142, 207, 255) if percent_num >= 10 else (255, 220, 60),
-                    font=font_percent,
-                )
-
-                y += card_h + card_gap
+        idx = 0
+        for apiname in new_achievements:
+            detail = achievement_details.get(apiname)
+            if not detail:
+                y += card_heights[idx] + card_gap
                 idx += 1
+                continue
+
+            name_lines, desc_lines, percent_str = card_texts[idx]
+            percent_num = percents[idx]
+            card_h = card_heights[idx]
+            card_x0 = padding_h
+            card_x1 = width - padding_h
+            card_y0 = int(y)
+            card_y1 = int(y + card_h)
+            card_w = card_x1 - card_x0
+            card_hh = card_y1 - card_y0
+
+            card_bg = Image.new("RGBA", (card_w, card_hh), card_base_bg)
+            card = Image.new("RGBA", (card_w, card_hh), (0, 0, 0, 0))
+            mask = Image.new("L", (card_w, card_hh), 0)
+            mask_draw = ImageDraw.Draw(mask)
+            mask_draw.rounded_rectangle((0, 0, card_w, card_hh), radius=card_radius, fill=255)
+            card.paste(card_bg, (0, 0), mask)
+
+            if percent_num < 10:
+                border_draw = ImageDraw.Draw(card)
+                gold_color = (255, 215, 128, 255)
+                border_width = 3
+                border_rect = (
+                    border_width // 2,
+                    border_width // 2,
+                    card_w - border_width // 2 - 1,
+                    card_hh - border_width // 2 - 1,
+                )
+                border_draw.rounded_rectangle(border_rect, radius=card_radius, outline=gold_color, width=border_width)
+
+            bar_margin_x = 18
+            bar_margin_y = 12
+            card_bar_height = 8
+            bar_radius2 = card_bar_height // 2
+            bar_x0 = bar_margin_x
+            bar_x1 = card_w - bar_margin_x
+            bar_y1 = card_hh - bar_margin_y
+            bar_y0 = bar_y1 - card_bar_height
+            card_draw = ImageDraw.Draw(card)
+            card_draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=bar_radius2, fill=(60, 62, 70, 180))
+            if percent_num > 0:
+                card_fill_w = int((bar_x1 - bar_x0) * percent_num / 100)
+                if card_fill_w > 0:
+                    card_draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + card_fill_w, bar_y1), radius=bar_radius2, fill=(26, 159, 255, 255))
+
+            card_fg = Image.new("RGBA", (card_w, card_hh), card_inner_bg)
+            card.paste(card_fg, (0, 0), mask)
+            img.alpha_composite(card, (card_x0, card_y0))
+
+            icon_url = detail.get("icon")
+            icon_img = None
+            if icon_url:
+                icon_img = await self._load_achievement_icon(str(icon_url), icon_size)
+
+            icon_x = card_x0 + 12
+            icon_y = card_y0 + (card_h - icon_size) // 2
+            if icon_img:
+                if percent_num < 10:
+                    glow_size = 10
+                    canvas_size = icon_size + 2 * glow_size
+                    icon_canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+                    glow = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+                    glow_draw = ImageDraw.Draw(glow)
+                    for r in range(canvas_size // 2, icon_size // 2, -1):
+                        alpha = int(120 * (canvas_size // 2 - r) / glow_size)
+                        color = (255, 220, 60, max(0, alpha))
+                        glow_draw.ellipse(
+                            [
+                                canvas_size // 2 - r,
+                                canvas_size // 2 - r,
+                                canvas_size // 2 + r,
+                                canvas_size // 2 + r,
+                            ],
+                            outline=None,
+                            fill=color,
+                        )
+                    icon_canvas = Image.alpha_composite(icon_canvas, glow)
+                    icon_canvas.paste(icon_img, (glow_size, glow_size), icon_img)
+                    img.alpha_composite(icon_canvas, (icon_x - glow_size, icon_y - glow_size))
+                else:
+                    img.alpha_composite(icon_img, (icon_x, icon_y))
+
+            text_x = icon_x + icon_size + icon_margin_right
+            text_y = card_y0 + text_margin_top
+            for i, line in enumerate(name_lines):
+                draw.text((text_x, text_y + i * 22), line, fill=(255, 255, 255), font=font_name)
+            desc_y = text_y + len(name_lines) * 22 + 2
+            for i, line in enumerate(desc_lines):
+                draw.text((text_x, desc_y + i * 18), line, fill=(187, 187, 187), font=font_desc)
+            percent_y = desc_y + len(desc_lines) * 18 + 6
+
+            percent_label = "全球解锁率："
+            percent_label_bbox = draw.textbbox((0, 0), percent_label, font=font_percent)
+            label_w = percent_label_bbox[2] - percent_label_bbox[0]
+            bar_x_text = text_x + label_w + 4
+            bar_y_text = percent_y + 4
+            bar_height_text = 10
+            bar_length = card_x1 - bar_x_text - 48
+            bar_radius3 = bar_height_text // 2
+
+            if percent_num < 10:
+                glow_radius = 16
+                for r in range(glow_radius, 0, -4):
+                    draw.text(
+                        (text_x, percent_y),
+                        percent_label,
+                        fill=(255, 220, 60, int(60 * r / glow_radius)),
+                        font=font_percent,
+                    )
+                value_x = bar_x_text + bar_length + 8
+                for r in range(glow_radius, 0, -4):
+                    draw.text(
+                        (value_x, percent_y),
+                        percent_str,
+                        fill=(255, 220, 60, int(60 * r / glow_radius)),
+                        font=font_percent,
+                    )
+
+            draw.text(
+                (text_x, percent_y),
+                percent_label,
+                fill=(142, 207, 255) if percent_num >= 10 else (255, 220, 60),
+                font=font_percent,
+            )
+            draw.rounded_rectangle(
+                (bar_x_text, bar_y_text, bar_x_text + bar_length, bar_y_text + bar_height_text),
+                radius=bar_radius3,
+                fill=(60, 62, 70, 180),
+            )
+            if percent_num > 0:
+                fill_w_text = int(bar_length * percent_num / 100)
+                if fill_w_text > 0:
+                    draw.rounded_rectangle(
+                        (bar_x_text, bar_y_text, bar_x_text + fill_w_text, bar_y_text + bar_height_text),
+                        radius=bar_radius3,
+                        fill=(26, 159, 255, 255),
+                    )
+            value_x = bar_x_text + bar_length + 8
+            draw.text(
+                (value_x, percent_y),
+                percent_str,
+                fill=(142, 207, 255) if percent_num >= 10 else (255, 220, 60),
+                font=font_percent,
+            )
+
+            y += card_h + card_gap
+            idx += 1
 
         out = img.convert("RGB")
         img_byte_arr = io.BytesIO()

@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import hashlib
 import html
-from html.parser import HTMLParser
 import ipaddress
 import json
 import os
@@ -11,10 +10,10 @@ import random
 import re
 import tempfile
 import time
+import uuid
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from io import BytesIO
-import uuid
 from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List
@@ -23,14 +22,14 @@ from urllib.parse import quote, urljoin, urlparse
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 
-from .achievement_monitor import AchievementMonitor
-from .emoji_text import draw_text_with_emoji, measure_text_with_emoji
-from .game_start_render import render_game_start
-
-from astrbot.api import AstrBotConfig, logger
 import astrbot.api.message_components as Comp
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools
+
+from .achievement_monitor import AchievementMonitor
+from .emoji_text import draw_text_with_emoji
+from .game_start_render import render_game_start
 
 EVENT_TEXT_WRAP_THRESHOLD = 20
 
@@ -153,9 +152,7 @@ class SteamFriendMonitor(Star):
             "https://www.steamgriddb.com",
         )
 
-        self.http: httpx.AsyncClient | None = None
-        self._http_lock = asyncio.Lock()
-        self._http_last_reset_ts = 0.0
+        self._proxy_url = str(self.config.get("proxy_url") or "").strip()
         self.bytes_cache: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
         self.icon_url_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._game_name_cache: Dict[str, str] = {}
@@ -167,7 +164,10 @@ class SteamFriendMonitor(Star):
         self._state_lock = Lock()
         self._state_dirty = False
         self._bg_tasks: set[asyncio.Task] = set()
-        self.achievement_monitor = AchievementMonitor(self.data_dir)
+        self.http = self._build_http_client()
+        self.achievement_monitor = AchievementMonitor(
+            self.data_dir, self.http, self.STEAM_API_BASE
+        )
         self.achievement_poll_tasks: Dict[tuple[str, str, str], asyncio.Task] = {}
         self.achievement_final_tasks: Dict[tuple[str, str, str], asyncio.Task] = {}
         self.achievement_snapshots: Dict[tuple[str, str, str], List[str]] = {}
@@ -234,9 +234,6 @@ class SteamFriendMonitor(Star):
             font_name = "NotoSansHans-Medium.otf"
         return self.font_paths.get(font_name) or font_name
 
-    def _proxy_url(self) -> str:
-        return str(self.config.get("proxy_url", "") or "").strip()
-
     def _build_http_client(self) -> httpx.AsyncClient:
         timeout = httpx.Timeout(connect=10.0, read=15.0, write=15.0, pool=5.0)
         limits = httpx.Limits(
@@ -244,56 +241,21 @@ class SteamFriendMonitor(Star):
             max_keepalive_connections=10,
             keepalive_expiry=20.0,
         )
-        proxy_url = self._proxy_url()
-        client_kwargs: Dict[str, Any] = {
-            "timeout": timeout,
-            "follow_redirects": True,
-            "limits": limits,
-        }
-        if proxy_url:
-            client_kwargs["proxy"] = proxy_url
-        return httpx.AsyncClient(
-            **client_kwargs,
-        )
-
-    async def _ensure_http_client(self) -> httpx.AsyncClient:
-        if self.http is not None:
-            return self.http
-        async with self._http_lock:
-            if self.http is None:
-                self.http = self._build_http_client()
-        return self.http
-
-    async def _reset_http_client(
-        self,
-        reason: str,
-        err: Exception | None = None,
-    ) -> httpx.AsyncClient:
-        now_ts = time.time()
-        async with self._http_lock:
-            if self.http is not None and (now_ts - self._http_last_reset_ts) < 5:
-                return self.http
-
-            old = self.http
-            self.http = self._build_http_client()
-            self._http_last_reset_ts = now_ts
-
-        if old is not None:
-            with contextlib.suppress(Exception):
-                await old.aclose()
-
-        if err is not None:
-            logger.warning(
-                "[steam-monitor] http client reset: "
-                f"reason={reason} err_type={type(err).__name__} err={repr(err)}"
+        try:
+            return httpx.AsyncClient(
+                proxy=self._proxy_url or None,
+                trust_env=False,
+                follow_redirects=True,
+                timeout=timeout,
+                limits=limits,
             )
-        else:
-            logger.warning(f"[steam-monitor] http client reset: reason={reason}")
-        return self.http
+        except (httpx.InvalidURL, ValueError, ImportError) as exc:
+            # HTTPX exceptions may include credentials embedded in the proxy URL.
+            raise ValueError(
+                f"Invalid SFM proxy_url or transport: {type(exc).__name__}"
+            ) from None
 
     async def initialize(self):
-        self.achievement_monitor.steam_api_base = self.STEAM_API_BASE
-        await self._ensure_http_client()
         self._task = asyncio.create_task(self._poll_loop())
         logger.info(
             "[steam-monitor] runtime: "
@@ -303,9 +265,8 @@ class SteamFriendMonitor(Star):
         )
         logger.info(
             "[steam-monitor] network cfg: "
-            f"proxy_url={'configured' if self.config.get('proxy_url', '') else 'direct'} "
-            "image cfg: "
-            f"image_proxy_prefix={self.config.get('image_proxy_prefix', 'https://images.weserv.nl/?url=')} "
+            f"proxy_url={'configured' if self._proxy_url else 'direct'} "
+            f"image_relay={'enabled' if self.config.get('image_proxy_prefix', 'default') else 'disabled'} "
             f"strict_remote_host={self.config.get('strict_remote_host', False)} "
             f"remote_host_allowlist={self.config.get('remote_host_allowlist', '')} "
             f"max_redirects={self.config.get('max_redirects', 3)} "
@@ -320,28 +281,22 @@ class SteamFriendMonitor(Star):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        for t in list(self._bg_tasks):
-            t.cancel()
+        tasks = {
+            *self._bg_tasks,
+            *self._image_push_workers.values(),
+            *self.achievement_poll_tasks.values(),
+            *self.achievement_final_tasks.values(),
+        }
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._bg_tasks.clear()
-
-        for t in list(self._image_push_workers.values()):
-            t.cancel()
         self._image_push_workers.clear()
         self._image_push_queues.clear()
-
-        for t in list(self.achievement_poll_tasks.values()):
-            t.cancel()
         self.achievement_poll_tasks.clear()
-        for t in list(self.achievement_final_tasks.values()):
-            t.cancel()
         self.achievement_final_tasks.clear()
         self.achievement_snapshots.clear()
-        with contextlib.suppress(Exception):
-            await self.achievement_monitor.aclose()
-
-        if self.http:
-            await self.http.aclose()
-            self.http = None
+        await self.http.aclose()
         logger.info("[steam-monitor] terminated")
 
     def _load_state(self) -> Dict[str, Any]:
@@ -729,14 +684,19 @@ class SteamFriendMonitor(Star):
                 sid,
                 gameid,
             )
-            achievements_list = list(achievements) if achievements else []
-            # 保存游戏开始时的成就快照到内存和持久化缓存（后续用于判断新成就）
-            self.achievement_snapshots[key] = achievements_list
-            # 保存到持久化缓存，以便插件重启后仍能判断重复
+            # An unavailable baseline is not an empty achievement list.
             cache_key = self.achievement_monitor._make_key(target, sid, gameid)
-            self.achievement_monitor.initial_achievements[cache_key] = achievements_list
-            self.achievement_monitor._save_achievements_cache()
-            
+            if achievements is not None:
+                self.achievement_snapshots[key] = list(achievements)
+                self.achievement_monitor.initial_achievements[cache_key] = list(
+                    achievements
+                )
+                self.achievement_monitor._save_achievements_cache()
+            elif cache_key in self.achievement_monitor.initial_achievements:
+                self.achievement_snapshots[key] = list(
+                    self.achievement_monitor.initial_achievements[cache_key]
+                )
+
             poll_task = asyncio.create_task(
                 self._achievement_periodic_check(
                     target,
@@ -747,7 +707,13 @@ class SteamFriendMonitor(Star):
                 )
             )
             self.achievement_poll_tasks[key] = poll_task
-            poll_task.add_done_callback(lambda t: self.achievement_poll_tasks.pop(key, None))
+            poll_task.add_done_callback(
+                lambda t: (
+                    self.achievement_poll_tasks.pop(key, None)
+                    if self.achievement_poll_tasks.get(key) is t
+                    else None
+                )
+            )
         except Exception as e:
             logger.warning(
                 f"[steam-monitor] start achievement monitoring failed sid={sid} gameid={gameid}: {e}"
@@ -784,7 +750,13 @@ class SteamFriendMonitor(Star):
             )
         )
         self.achievement_final_tasks[key] = final_task
-        final_task.add_done_callback(lambda t: self.achievement_final_tasks.pop(key, None))
+        final_task.add_done_callback(
+            lambda t: (
+                self.achievement_final_tasks.pop(key, None)
+                if self.achievement_final_tasks.get(key) is t
+                else None
+            )
+        )
 
     async def _achievement_periodic_check(
         self,
@@ -804,7 +776,7 @@ class SteamFriendMonitor(Star):
                 if self.achievement_monitor.is_blacklisted(gameid):
                     break
 
-                before = set(self.achievement_snapshots.get(key, []))
+                before = self.achievement_snapshots.get(key)
                 current = await self.achievement_monitor.get_player_achievements(
                     api_key,
                     target,
@@ -832,7 +804,9 @@ class SteamFriendMonitor(Star):
                 self.achievement_snapshots[key] = list(current_set)
                 self.achievement_monitor.initial_achievements[cache_key] = list(current_set)
 
-                new_achievements = current_set - before
+                new_achievements = (
+                    current_set.difference(before) if before is not None else set()
+                )
                 if new_achievements:
                     await self._notify_new_achievements(
                         target,
@@ -841,6 +815,7 @@ class SteamFriendMonitor(Star):
                         gameid,
                         game_name,
                         new_achievements,
+                        current_set,
                     )
         except asyncio.CancelledError:
             pass
@@ -879,7 +854,11 @@ class SteamFriendMonitor(Star):
                 return
 
             current_set = set(current)
-            new_achievements = current_set - before
+            has_baseline = (
+                key in self.achievement_snapshots
+                or cache_key in self.achievement_monitor.initial_achievements
+            )
+            new_achievements = current_set - before if has_baseline else set()
             if new_achievements:
                 await self._notify_new_achievements(
                     target,
@@ -888,6 +867,7 @@ class SteamFriendMonitor(Star):
                     gameid,
                     game_name,
                     new_achievements,
+                    current_set,
                 )
             
             # 游戏结束后，将当前成就状态保存到持久化缓存（标记为已推送过）
@@ -902,7 +882,8 @@ class SteamFriendMonitor(Star):
                 f"[steam-monitor] achievement final check failed sid={sid} gameid={gameid}: {e}"
             )
         finally:
-            self.achievement_snapshots.pop(key, None)
+            if self.achievement_final_tasks.get(key) is asyncio.current_task():
+                self.achievement_snapshots.pop(key, None)
 
     async def _notify_new_achievements(
         self,
@@ -912,13 +893,13 @@ class SteamFriendMonitor(Star):
         gameid: str,
         game_name: str,
         new_achievements: set[str],
+        unlocked_set: set[str],
     ):
         if not self._achievement_enabled() or not new_achievements:
             return
 
         achievements_to_notify = list(new_achievements)[: self._achievement_max_notify()]
         extra_count = len(new_achievements) - len(achievements_to_notify)
-        key = self._achievement_key(target, sid, gameid)
         api_key = str(self.config.get("steam_api_key", "")).strip()
 
         details: Dict[str, Any] = {}
@@ -940,17 +921,6 @@ class SteamFriendMonitor(Star):
 
         if details:
             try:
-                unlocked_set = await self.achievement_monitor.get_player_achievements(
-                    api_key,
-                    target,
-                    sid,
-                    gameid,
-                )
-                if not unlocked_set:
-                    unlocked_set = set(self.achievement_snapshots.get(key, []))
-                if unlocked_set is None:
-                    unlocked_set = set()
-
                 font_path = self.get_font_path("NotoSansHans-Regular.otf") or str(
                     self.plugin_dir / "fonts" / "NotoSansCJKsc-Regular.otf"
                 )
@@ -1028,8 +998,7 @@ class SteamFriendMonitor(Star):
         name_zh = fallback_name or "未知游戏"
 
         try:
-            http = await self._ensure_http_client()
-            resp_zh = await http.get(url_zh)
+            resp_zh = await self.http.get(url_zh)
             data_zh = resp_zh.json()
             info_zh = data_zh.get(gid, {}).get("data", {})
             name_zh = info_zh.get("name") or name_zh
@@ -1050,8 +1019,7 @@ class SteamFriendMonitor(Star):
 
         url = f"{self.STEAM_API_BASE}/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={gid}"
         try:
-            http = await self._ensure_http_client()
-            resp = await http.get(url)
+            resp = await self.http.get(url)
             if resp.status_code == 200:
                 data = resp.json()
                 player_count = data.get("response", {}).get("player_count")
@@ -1111,7 +1079,7 @@ class SteamFriendMonitor(Star):
                 steam_api_base=self.STEAM_API_BASE,
                 bg_image_path=bg_image_path,
                 bg_opacity=bg_opacity,
-                client=await self._ensure_http_client(),
+                client=self.http,
             )
             with tempfile.NamedTemporaryFile(
                 delete=False,
@@ -1227,62 +1195,37 @@ class SteamFriendMonitor(Star):
         )
 
         max_retries = min(
-            10,
-            max(0, int(self.config.get("steam_fetch_max_retries", 3) or 3)),
+            10, max(0, int(self.config.get("steam_fetch_max_retries", 3)))
         )
-        retry_delay = 1.0
-        
+        summary_api = f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
+
         players: List[Dict[str, Any]] = []
         for i in range(0, len(uniq_ids), batch_size):
             chunk = uniq_ids[i : i + batch_size]
             params = {"key": api_key, "steamids": ",".join(chunk)}
-            
             for attempt in range(max_retries + 1):
                 try:
-                    http = await self._ensure_http_client()
-                    summary_api = f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-                    r = await http.get(summary_api, params=params)
-                    r.raise_for_status()
-                    data = r.json()
-                    players.extend(data.get("response", {}).get("players", []))
-                    break  # 成功，跳出重试循环
-                except httpx.PoolTimeout as e:
-                    if attempt < max_retries:
-                        logger.warning(
-                            "[steam-monitor] fetch players pool timeout "
-                            f"(attempt {attempt + 1}/{max_retries + 1}): "
-                            f"{type(e).__name__} {repr(e)}"
-                        )
-                        await self._reset_http_client("fetch_players_pool_timeout", e)
-                        delay = retry_delay * (2 ** attempt) + random.uniform(0.0, 0.35)
-                        await asyncio.sleep(delay)
-                        continue
-                    logger.error(
-                        "[steam-monitor] fetch players failed after "
-                        f"{max_retries + 1} attempts: {type(e).__name__} {repr(e)}"
-                    )
-                    raise RuntimeError(
-                        f"无法连接 Steam API（已重试 {max_retries} 次）：{type(e).__name__}"
-                    ) from e
-                except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as e:
-                    if attempt < max_retries:
-                        logger.warning(
-                            "[steam-monitor] fetch players network error "
-                            f"(attempt {attempt + 1}/{max_retries + 1}): "
-                            f"{type(e).__name__} {repr(e)}"
-                        )
-                        await self._reset_http_client("fetch_players_network_error", e)
-                        delay = retry_delay * (2 ** attempt) + random.uniform(0.0, 0.35)
-                        await asyncio.sleep(delay)  # 指数退避 + 轻微抖动
-                        continue
-                    else:
-                        logger.error(
-                            "[steam-monitor] fetch players failed after "
-                            f"{max_retries + 1} attempts: {type(e).__name__} {repr(e)}"
-                        )
+                    response = await self.http.get(summary_api, params=params)
+                    if not response.is_success:
+                        # Do not include a query string containing the API key in chat or logs.
                         raise RuntimeError(
-                            f"无法连接 Steam API（已重试 {max_retries} 次）：{type(e).__name__}"
-                        ) from e
+                            f"Steam API 请求失败（HTTP {response.status_code}）"
+                        )
+                    players.extend(
+                        response.json().get("response", {}).get("players", [])
+                    )
+                    break
+                except httpx.TransportError as exc:
+                    if attempt == max_retries:
+                        raise RuntimeError(
+                            f"无法连接 Steam API（已重试 {max_retries} 次）：{type(exc).__name__}"
+                        ) from None
+                    # Closing the shared pool would also cancel unrelated in-flight requests.
+                    logger.warning(
+                        f"[steam-monitor] fetch players failed ({type(exc).__name__}), "
+                        f"retry {attempt + 1}/{max_retries}"
+                    )
+                    await asyncio.sleep(min(2**attempt, 30) + random.uniform(0.0, 0.35))
 
         return players
 
@@ -1444,12 +1387,12 @@ class SteamFriendMonitor(Star):
                 )
                 return False
 
-            if not self._proxy_url() and await self._is_host_resolved_private(host):
+            if not self._proxy_url and await self._is_host_resolved_private(host):
                 logger.warning(
                     f"[steam-monitor] blocked remote url by dns-resolved private ip: url={url} host={host}"
                 )
                 return False
-            if self._proxy_url():
+            if self._proxy_url:
                 logger.debug(
                     "[steam-monitor] skip local DNS private check because proxy_url is configured: "
                     f"url={url} host={host}"
@@ -1531,8 +1474,7 @@ class SteamFriendMonitor(Star):
                     logger.debug(
                         f"[steam-monitor] request hop={hop}/{max_redirects} current={current}"
                     )
-                    http = await self._ensure_http_client()
-                    async with http.stream(
+                    async with self.http.stream(
                         "GET", current, follow_redirects=False, headers=headers
                     ) as resp:
                         logger.debug(
@@ -1630,15 +1572,6 @@ class SteamFriendMonitor(Star):
                         f"[steam-monitor] stop trying current origin after hop={hop} current={current}"
                     )
                     break
-            except httpx.PoolTimeout as e:
-                logger.debug(
-                    f"[steam-monitor] fetch image bytes pool timeout: {origin} "
-                    f"err_type={type(e).__name__} err={repr(e)}"
-                )
-                await self._reset_http_client("fetch_url_bytes_pool_timeout", e)
-                fail_reasons.append(
-                    f"exception:{origin}:{type(e).__name__}:{repr(e)}"
-                )
             except Exception as e:
                 logger.debug(
                     f"[steam-monitor] fetch image bytes failed: {origin} err={e}"
@@ -1724,10 +1657,8 @@ class SteamFriendMonitor(Star):
 
         headers = {"Authorization": f"Bearer {self.SGDB_API_KEY}"}
         try:
-            http = await self._ensure_http_client()
-
             game_url = f"{self.SGDB_API_BASE}/api/v2/games/steam/{gid}"
-            resp_game = await http.get(game_url, headers=headers)
+            resp_game = await self.http.get(game_url, headers=headers)
             if resp_game.status_code != 200:
                 return None
             game_data = resp_game.json()
@@ -1742,7 +1673,7 @@ class SteamFriendMonitor(Star):
                 f"{self.SGDB_API_BASE}/api/v2/grids/game/{sgdb_game_id}"
                 "?dimensions=460x215&type=static&limit=1"
             )
-            resp_grid = await http.get(grid_url, headers=headers)
+            resp_grid = await self.http.get(grid_url, headers=headers)
             if resp_grid.status_code != 200:
                 return None
             grid_data = resp_grid.json()
@@ -3056,9 +2987,11 @@ class SteamFriendMonitor(Star):
             return None, "未配置 steam_api_key，无法解析自定义链接"
         url = f"{self.STEAM_API_BASE}/ISteamUser/ResolveVanityURL/v1/"
         try:
-            http = await self._ensure_http_client()
-            resp = await http.get(url, params={"key": api_key, "vanityurl": vanity})
-            resp.raise_for_status()
+            resp = await self.http.get(
+                url, params={"key": api_key, "vanityurl": vanity}
+            )
+            if not resp.is_success:
+                return None, f"解析自定义链接失败（HTTP {resp.status_code}）"
             data = resp.json()
             response = data.get("response", {})
             if response.get("success") == 1:
@@ -3068,7 +3001,7 @@ class SteamFriendMonitor(Star):
                 return None, f"API 返回的 SteamID64 无效: {sid64}"
             return None, f"无法解析自定义链接 '{vanity}': {response.get('message', '未知错误')}"
         except Exception as e:
-            return None, f"解析自定义链接失败: {e}"
+            return None, f"解析自定义链接失败（{type(e).__name__}）"
 
     async def _resolve_to_steam_id64(self, raw: str) -> tuple[str | None, str | None]:
         """
@@ -3487,6 +3420,7 @@ class SteamFriendMonitor(Star):
                 appid=gid,
                 sgdb_api_base=self.SGDB_API_BASE,
                 steam_api_base=self.STEAM_API_BASE,
+                client=self.http,
             )
             with tempfile.NamedTemporaryFile(
                 delete=False,

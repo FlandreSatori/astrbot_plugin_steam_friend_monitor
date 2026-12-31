@@ -1,12 +1,16 @@
-import os
+import asyncio
 import io
+import os
 import time
-import httpx
-from PIL import Image, ImageDraw, ImageFont
 from urllib.parse import quote
 
+import httpx
+from PIL import Image, ImageDraw, ImageFont
+
 from astrbot.api import logger
+
 from .emoji_text import draw_text_with_emoji, measure_text_with_emoji
+from .network import download_image
 
 BG_COLOR_TOP = (49, 80, 66)
 BG_COLOR_BOTTOM = (28, 35, 44)
@@ -15,7 +19,6 @@ COVER_W, COVER_H = 80, 120
 IMG_W, IMG_H = 512, 192  # 16:6，画布高度减少三分之一
 # 星星素材路径
 STAR_BG_PATH = os.path.join(os.path.dirname(__file__), "star_767x809.png")
-MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
 PLAYTIME_CACHE_TTL_SEC = 7 * 24 * 3600
 _PLAYTIME_CACHE: dict[str, tuple[float, float]] = {}
 
@@ -49,45 +52,6 @@ def _safe_json(resp: httpx.Response) -> dict:
         return {}
 
 
-async def _download_binary(
-    client: httpx.AsyncClient,
-    url: str,
-    max_bytes: int = MAX_DOWNLOAD_BYTES,
-    expect_image: bool = True,
-) -> bytes | None:
-    try:
-        async with client.stream("GET", url) as resp:
-            if resp.status_code != 200:
-                return None
-            content_type = str(resp.headers.get("content-type", "")).lower()
-            if expect_image and content_type and not content_type.startswith("image/"):
-                logger.warning(
-                    f"[steam-monitor] non-image response while downloading: url={url} content-type={content_type}"
-                )
-                return None
-            content_length = int(resp.headers.get("content-length", "0") or 0)
-            if content_length > max_bytes:
-                logger.warning(
-                    f"[steam-monitor] download too large by header: url={url} size={content_length}"
-                )
-                return None
-
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes():
-                if not chunk:
-                    continue
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    logger.warning(
-                        f"[steam-monitor] download exceeded limit while reading: url={url}"
-                    )
-                    return None
-            return bytes(buf) if buf else None
-    except Exception as e:
-        logger.debug(f"[steam-monitor] download failed: url={url} err={e}")
-        return None
-
-
 async def get_avatar_path(data_dir, steamid, url, client: httpx.AsyncClient, force_update=False):
     avatar_dir = os.path.join(data_dir, "avatars")
     os.makedirs(avatar_dir, exist_ok=True)
@@ -99,7 +63,7 @@ async def get_avatar_path(data_dir, steamid, url, client: httpx.AsyncClient, for
     if not url:
         return path if os.path.exists(path) else None
     try:
-        raw = await _download_binary(client, url)
+        raw = await download_image(client, url)
         if raw:
             with open(path, "wb") as f:
                 f.write(raw)
@@ -115,15 +79,13 @@ async def get_sgdb_vertical_cover(
     sgdb_game_name=None,
     appid=None,
     sgdb_api_base=None,
-    client: httpx.AsyncClient | None = None,
+    *,
+    client: httpx.AsyncClient,
 ):
     if not sgdb_api_key:
         return None
     headers = {"Authorization": f"Bearer {sgdb_api_key}"}
     sgdb_api_base = (sgdb_api_base or "https://www.steamgriddb.com").rstrip("/")
-    owns_client = client is None
-    if owns_client:
-        client = httpx.AsyncClient(timeout=10, follow_redirects=True)
 
     async def _query_cover_by_name(name: str) -> str | None:
         encoded = quote(str(name or "").strip(), safe="")
@@ -171,9 +133,6 @@ async def get_sgdb_vertical_cover(
     except Exception as e:
         logger.warning(f"[steam-monitor] get SGDB cover failed appid={appid}: {e}")
         return None
-    finally:
-        if owns_client:
-            await client.aclose()
 
 
 async def get_cover_path(
@@ -185,49 +144,42 @@ async def get_cover_path(
     sgdb_game_name=None,
     appid=None,
     sgdb_api_base=None,
-    client: httpx.AsyncClient | None = None,
+    *,
+    client: httpx.AsyncClient,
 ):
     cover_dir = os.path.join(data_dir, "covers_v")
     os.makedirs(cover_dir, exist_ok=True)
     path = os.path.join(cover_dir, f"{gameid}.jpg")
-    # 只在本地不存在时才云端获取
-    if os.path.exists(path):
+    if os.path.exists(path) and not force_update:
         return path
 
-    owns_client = client is None
-    if owns_client:
-        client = httpx.AsyncClient(timeout=10, follow_redirects=True)
+    url = await get_sgdb_vertical_cover(
+        game_name,
+        sgdb_api_key,
+        sgdb_game_name=sgdb_game_name,
+        appid=appid,
+        sgdb_api_base=sgdb_api_base,
+        client=client,
+    )
+    if url:
+        try:
+            raw = await download_image(client, url)
+            if raw:
+                with open(path, "wb") as f:
+                    f.write(raw)
+                return path
+        except Exception as e:
+            logger.warning(f"[steam-monitor] SGDB cover download failed gameid={gameid}: {e}")
 
-    # 只尝试 SGDB 竖版封面
-    try:
-        url = await get_sgdb_vertical_cover(
-            game_name,
-            sgdb_api_key,
-            sgdb_game_name=sgdb_game_name,
-            appid=appid,
-            sgdb_api_base=sgdb_api_base,
-            client=client,
-        )
-        if url and client is not None:
-            try:
-                raw = await _download_binary(client, url)
-                if raw:
-                    with open(path, "wb") as f:
-                        f.write(raw)
-                    return path
-            except Exception as e:
-                logger.warning(f"[steam-monitor] SGDB cover download failed gameid={gameid}: {e}")
-
-        logger.info(
-            f"[steam-monitor] SGDB cover missing, fallback to local default gameid={gameid} game_name={game_name}"
-        )
-        missing_cover = os.path.join(os.path.dirname(__file__), "missingcover.jpg")
-        if os.path.exists(missing_cover):
-            return missing_cover
-        return None
-    finally:
-        if owns_client:
-            await client.aclose()
+    if os.path.exists(path):
+        return path
+    logger.info(
+        f"[steam-monitor] SGDB cover missing, fallback to local default gameid={gameid} game_name={game_name}"
+    )
+    missing_cover = os.path.join(os.path.dirname(__file__), "missingcover.jpg")
+    if os.path.exists(missing_cover):
+        return missing_cover
+    return None
 
 
 def text_wrap(text, font, max_width):
@@ -283,57 +235,56 @@ async def get_playtime_hours(
     appid,
     retry_times=1,
     steam_api_base=None,
-    client: httpx.AsyncClient | None = None,
+    *,
+    client: httpx.AsyncClient,
 ):
     """通过 Steam Web API 获取总游玩小时数；失败时回退到最近一次成功缓存。"""
-    import asyncio
-
+    if not api_key:
+        return None
     steam_api_base = (steam_api_base or "https://api.steampowered.com").rstrip("/")
-    url = (
-        f"{steam_api_base}/IPlayerService/GetOwnedGames/v1/"
-        f"?key={api_key}&steamid={steamid}&include_appinfo=0&appids_filter[0]={appid}"
-    )
+    url = f"{steam_api_base}/IPlayerService/GetOwnedGames/v1/"
     cached_hours = _playtime_cache_get(str(steamid), str(appid))
-    owns_client = client is None
-    if owns_client:
-        client = httpx.AsyncClient(timeout=10, follow_redirects=True)
-    try:
-        for attempt in range(retry_times):
-            try:
-                resp = await client.get(
-                    url,
-                    timeout=httpx.Timeout(connect=3.0, read=4.0, write=4.0, pool=2.0),
-                )
-                if resp.status_code == 200:
-                    data = _safe_json(resp)
-                    games = data.get("response", {}).get("games", [])
-                    for g in games:
-                        if str(g.get("appid")) == str(appid):
-                            playtime_min = g.get("playtime_forever", 0)
-                            hours = round(playtime_min / 60, 1)
-                            _playtime_cache_set(str(steamid), str(appid), hours)
-                            return hours
-                    logger.debug(
-                        f"[steam-monitor] playtime game not found steamid={steamid} appid={appid}"
-                    )
-                else:
-                    logger.debug(
-                        f"[steam-monitor] playtime request status={resp.status_code} steamid={steamid} appid={appid}"
-                    )
-            except Exception as e:
-                logger.warning(f"[steam-monitor] get playtime failed appid={appid}: {e}")
-            if attempt < retry_times - 1:
-                await asyncio.sleep(1)
-        if cached_hours is not None:
-            logger.debug(
-                "[steam-monitor] playtime fallback to cache "
-                f"steamid={steamid} appid={appid} hours={cached_hours}"
+    for attempt in range(retry_times):
+        try:
+            resp = await client.get(
+                url,
+                params={
+                    "key": api_key,
+                    "steamid": steamid,
+                    "include_appinfo": 0,
+                    "appids_filter[0]": appid,
+                },
+                timeout=httpx.Timeout(connect=3.0, read=4.0, write=4.0, pool=2.0),
             )
-            return cached_hours
-        return "N/A"
-    finally:
-        if owns_client:
-            await client.aclose()
+            if resp.status_code == 200:
+                data = _safe_json(resp)
+                games = data.get("response", {}).get("games", [])
+                for g in games:
+                    if str(g.get("appid")) == str(appid):
+                        playtime_min = g.get("playtime_forever", 0)
+                        hours = round(playtime_min / 60, 1)
+                        _playtime_cache_set(str(steamid), str(appid), hours)
+                        return hours
+                logger.debug(
+                    f"[steam-monitor] playtime game not found steamid={steamid} appid={appid}"
+                )
+            else:
+                logger.debug(
+                    f"[steam-monitor] playtime request status={resp.status_code} steamid={steamid} appid={appid}"
+                )
+        except Exception as e:
+            logger.warning(
+                f"[steam-monitor] get playtime failed appid={appid}: {type(e).__name__}"
+            )
+        if attempt < retry_times - 1:
+            await asyncio.sleep(1)
+    if cached_hours is not None:
+        logger.debug(
+            "[steam-monitor] playtime fallback to cache "
+            f"steamid={steamid} appid={appid} hours={cached_hours}"
+        )
+        return cached_hours
+    return "N/A"
 
 
 def get_font_path(font_name):
@@ -362,7 +313,6 @@ def render_game_start_image(
     # 字体
     fonts_dir = os.path.join(os.path.dirname(__file__), "fonts")
     default_regular = os.path.join(fonts_dir, "NotoSansHans-Regular.otf")
-    default_medium = os.path.join(fonts_dir, "NotoSansHans-Medium.otf")
 
     font_regular = default_regular
     if font_path and os.path.exists(font_path):
@@ -372,21 +322,16 @@ def render_game_start_image(
         if os.path.exists(fallback_regular):
             font_regular = fallback_regular
 
-    font_medium = default_medium
-    if "Regular" in os.path.basename(font_regular):
-        derived_medium = font_regular.replace("Regular", "Medium")
-        if os.path.exists(derived_medium):
-            font_medium = derived_medium
-    elif os.path.exists(default_medium):
-        font_medium = default_medium
-    elif os.path.exists(font_regular):
-        font_medium = font_regular
+    font_medium = str(font_regular).replace("Regular", "Medium")
+    if not os.path.exists(font_medium) or font_medium == str(font_regular):
+        font_medium = os.path.join(fonts_dir, "NotoSansHans-Medium.otf")
+        if not os.path.exists(font_medium):
+            font_medium = font_regular
     try:
-        font_bold = ImageFont.truetype(font_medium, 28)
         font = ImageFont.truetype(font_regular, 22)
         font_small = ImageFont.truetype(font_regular, 16)
     except Exception:
-        font_bold = font = font_small = ImageFont.load_default()
+        font = font_small = ImageFont.load_default()
 
     img_w = IMG_W
     img_h = IMG_H
@@ -505,20 +450,14 @@ def render_game_start_image(
 
     # 玩家名自适应字号
     max_playername_w = IMG_W - (text_x + 8) - 24
-    player_font_size = 28
     for size in range(28, 15, -2):
         try:
-            font_bold_tmp = ImageFont.truetype(font_medium, size)
+            font_bold_final = ImageFont.truetype(font_medium, size)
         except Exception:
-            font_bold_tmp = ImageFont.load_default()
-        measured_w = measure_text_with_emoji(player_name, font_bold_tmp)
+            font_bold_final = ImageFont.load_default()
+        measured_w = measure_text_with_emoji(player_name, font_bold_final)
         if measured_w <= max_playername_w:
-            player_font_size = size
             break
-    try:
-        font_bold_final = ImageFont.truetype(font_medium, player_font_size)
-    except Exception:
-        font_bold_final = ImageFont.load_default()
     draw_text_with_emoji(img, draw, (text_x + 8, text_y), player_name, fill=(255, 255, 255, 255), font=font_bold_final)
 
     # “正在玩”
@@ -560,15 +499,13 @@ async def render_game_start(
     steam_api_base=None,
     bg_image_path=None,
     bg_opacity=0.15,
-    client: httpx.AsyncClient | None = None,
+    *,
+    client: httpx.AsyncClient,
 ):
     logger.debug(f"[steam-monitor] render_game_start superpower={superpower}")
-    owns_client = client is None
-    if owns_client:
-        client = httpx.AsyncClient(timeout=10, follow_redirects=True)
-    try:
-        avatar_path = await get_avatar_path(data_dir, steamid, avatar_url, client=client)
-        cover_path = await get_cover_path(
+    avatar_path, cover_path, playtime_hours = await asyncio.gather(
+        get_avatar_path(data_dir, steamid, avatar_url, client=client),
+        get_cover_path(
             data_dir,
             gameid,
             game_name,
@@ -577,20 +514,11 @@ async def render_game_start(
             appid=appid,
             sgdb_api_base=sgdb_api_base,
             client=client,
-        )
-        playtime_hours = None
-        if api_key:
-            playtime_hours = await get_playtime_hours(
-                api_key,
-                steamid,
-                gameid,
-                retry_times=1,
-                steam_api_base=steam_api_base,
-                client=client,
-            )
-    finally:
-        if owns_client:
-            await client.aclose()
+        ),
+        get_playtime_hours(
+            api_key, steamid, gameid, steam_api_base=steam_api_base, client=client
+        ),
+    )
     img = render_game_start_image(
         player_name,
         avatar_path,

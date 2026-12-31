@@ -23,10 +23,10 @@
     "hint": "不含首次请求；建议 1-4"
   },
   "proxy_url": {
-    "description": "使用代理地址（留空直连）",
+    "description": "SFM 独立网络代理（留空直连）",
     "type": "string",
     "default": "",
-    "hint": "例如 http://127.0.0.1:7890 或 http://user:password@host:port；代理将用于所有网络请求，并跳过目标域名的本机 DNS 私网预解析"
+    "hint": "适用于好友、成就、头像、封面、时长和卡片测试。不继承 AstrBot 或系统代理。Docker 中请填写容器可达的代理地址，例如 http://172.17.0.1:7890。保存后重载插件。"
   },
   "cache_ttl_sec": {
     "description": "网页抓取缓存有效期（秒）",
@@ -146,6 +146,6 @@
     "description": "图片中转前缀（用于头像/游戏图标）",
     "type": "string",
     "default": "https://images.weserv.nl/?url=",
-    "hint": "留空为直连；可用 {url} 或 %s 占位，例如 https://images.weserv.nl/?url= 或 https://your-proxy/fetch?url={url}"
+    "hint": "状态图原图获取失败时尝试的中转服务，留空仅禁用中转，不影响独立网络代理。可用 {url} 或 %s 占位。"
   }
 }
